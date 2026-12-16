@@ -99,6 +99,7 @@ pub struct App {
     pub theme: Theme,
     pub config: Config,
     pub selected_vault: usize,
+    vault_picker: Option<usize>,
     pub unsaved_changes: bool,
     pub save: crate::saving::Save,
     pub sync_warning: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -233,6 +234,10 @@ pub(crate) fn handle_event(app: &mut App, event: Event) {
                 }
                 return;
             }
+            if let Some(cursor) = app.vault_picker {
+                handle_vault_picker(app, cursor, key.code);
+                return;
+            }
             if crate::saving::intercept(app, key) {
                 return;
             }
@@ -242,7 +247,7 @@ pub(crate) fn handle_event(app: &mut App, event: Event) {
                 && matches!(key.code, crossterm::event::KeyCode::Char('v' | 'V'))
                 && !app.config.vaults.is_empty()
             {
-                cycle_vault(app);
+                open_vault_picker(app);
                 return;
             }
             match app.screen {
@@ -255,7 +260,7 @@ pub(crate) fn handle_event(app: &mut App, event: Event) {
                 }
             }
         }
-        Event::Mouse(mouse) => {
+        Event::Mouse(mouse) if app.vault_picker.is_none() => {
             app.last_activity = Instant::now();
             handle_mouse_input(app, mouse);
         }
@@ -263,7 +268,7 @@ pub(crate) fn handle_event(app: &mut App, event: Event) {
     }
 }
 
-fn cycle_vault(app: &mut App) {
+fn open_vault_picker(app: &mut App) {
     if app.config.vaults.len() < 2 {
         app.status = Some("No other configured vault".into());
         return;
@@ -275,8 +280,33 @@ fn cycle_vault(app: &mut App) {
     if !matches!(app.screen, Screen::Login | Screen::Index) {
         return;
     }
+    #[cfg(feature = "yubikey")]
+    if let Some(attempt) = &app.hardware_attempt {
+        attempt
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        app.hardware_generation = app.hardware_generation.saturating_add(1);
+        app.login_error = Some("Authentication cancelled. Press R to retry.".into());
+    }
+    app.vault_picker = Some(app.selected_vault);
+}
+
+fn handle_vault_picker(app: &mut App, cursor: usize, code: crossterm::event::KeyCode) {
+    use crossterm::event::KeyCode;
+    let count = app.config.vaults.len();
+    app.vault_picker = match code {
+        KeyCode::Up | KeyCode::Char('k') => Some((cursor + count - 1) % count),
+        KeyCode::Down | KeyCode::Char('j') => Some((cursor + 1) % count),
+        KeyCode::Home => Some(0),
+        KeyCode::End => Some(count - 1),
+        KeyCode::Esc | KeyCode::Enter => None,
+        _ => return,
+    };
+    if code != KeyCode::Enter || cursor == app.selected_vault {
+        return;
+    }
     lock_app(app);
-    app.selected_vault = (app.selected_vault + 1) % app.config.vaults.len();
+    app.selected_vault = cursor;
     if let Err(error) = app.config.select_configured_vault(app.selected_vault) {
         app.login_error = Some(format!("Vault selection failed: {error}"));
         return;
@@ -296,6 +326,10 @@ fn draw_screen(frame: &mut ratatui::Frame, app: &mut App) {
     );
     if crate::saving::modal(app) {
         crate::saving::draw(frame, app);
+        return;
+    }
+    if let Some(cursor) = app.vault_picker {
+        crate::ui::login::draw_vault_picker(frame, app, cursor);
         return;
     }
     match app.screen {
@@ -537,6 +571,7 @@ fn maybe_auto_lock(app: &mut App) {
 }
 
 pub fn lock_app(app: &mut App) {
+    app.vault_picker = None;
     #[cfg(feature = "yubikey")]
     {
         app.key_choices.clear();
@@ -621,6 +656,7 @@ fn make_app(
         theme,
         config,
         selected_vault: 0,
+        vault_picker: None,
         unsaved_changes: false,
         save: Default::default(),
         sync_warning: Default::default(),
@@ -765,6 +801,7 @@ pub fn run(
             crate::input::login::poll_hardware(&mut app);
             if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
                 && matches!(app.screen, Screen::Login)
+                && app.vault_picker.is_none()
                 && !app.hardware_auto_started
                 && app.hardware_attempt.is_none()
             {
@@ -1570,6 +1607,106 @@ mod lifecycle_tests {
         }
     }
 
+    fn select_next_vault(app: &mut App) {
+        handle_event(
+            app,
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        );
+        assert_eq!(app.vault_picker, Some(app.selected_vault));
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            handle_event(app, Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+    }
+
+    #[test]
+    fn picker_cancel_and_reselect_keep_session_and_lock_closes_picker() {
+        use crate::config::AuthenticationMethod::Password;
+        let mut app = app();
+        app.config.vaults = vec![
+            configured_vault("first", Password, None, None),
+            configured_vault("other", Password, None, None),
+        ];
+        app.add_tab(
+            PathBuf::from("/tmp/first.kdbx"),
+            None,
+            Database::new(),
+            DatabaseKey::new(),
+            Vec::new(),
+        );
+        app.screen = Screen::Index;
+        let open = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        handle_event(&mut app, open.clone());
+        handle_event(&mut app, press(KeyCode::Up));
+        assert_eq!(app.vault_picker, Some(1));
+        for (code, expected) in [
+            (KeyCode::Home, 0),
+            (KeyCode::End, 1),
+            (KeyCode::Char('k'), 0),
+            (KeyCode::Char('j'), 1),
+        ] {
+            handle_event(&mut app, press(code));
+            assert_eq!(app.vault_picker, Some(expected));
+        }
+        handle_event(&mut app, press(KeyCode::Esc));
+        assert!(app.vault_picker.is_none());
+        handle_event(&mut app, open.clone());
+        handle_event(&mut app, press(KeyCode::Enter));
+        assert!(app.vault_picker.is_none());
+        assert_eq!(app.selected_vault, 0);
+        assert!(matches!(app.screen, Screen::Index) && app.kdbx.is_some());
+        handle_event(&mut app, open);
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+        );
+        assert!(app.vault_picker.is_none() && app.kdbx.is_none());
+        assert!(matches!(app.screen, Screen::Login));
+    }
+
+    #[test]
+    fn picker_respects_timeout_disconnect_and_pending_save() {
+        use crate::config::AuthenticationMethod::{Password, Yubikey};
+        let _guard = crate::worker::TEST_SERIAL.lock().unwrap();
+        for scenario in 0..3 {
+            let (mut a, path) = synthetic();
+            let before = std::fs::read(&path).unwrap();
+            a.config.vaults = vec![
+                configured_vault("active", Yubikey, Some(2), None),
+                configured_vault("other", Password, None, None),
+            ];
+            if scenario == 2 {
+                a.hardware_test_script = Some("import time;time.sleep(5)");
+                create_test(&mut a);
+                assert!(crate::saving::modal(&a));
+            }
+            control(&mut a, 'v');
+            if scenario == 2 {
+                assert!(a.vault_picker.is_none() && crate::saving::modal(&a));
+            } else {
+                assert_eq!(a.vault_picker, Some(0));
+                key(&mut a, KeyCode::Down);
+                assert_eq!(a.vault_picker, Some(1));
+            }
+            if scenario == 0 {
+                a.last_activity = Instant::now() - a.config.auto_lock - Duration::from_secs(1);
+                maybe_auto_lock(&mut a);
+            } else {
+                crate::presence::remove(&a.presence);
+                key(&mut a, KeyCode::Enter);
+            }
+            assert!(
+                a.vault_picker.is_none() && a.kdbx.is_none() && matches!(a.screen, Screen::Login)
+            );
+            assert_eq!(a.selected_vault, 0);
+            for t in a.save_threads.drain(..) {
+                t.join().unwrap();
+            }
+            assert_eq!(before, std::fs::read(&path).unwrap());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn vault_switches_invalidate_stale_results_and_isolate_authentication() {
         use crate::config::AuthenticationMethod::{Password, Yubikey};
@@ -1588,10 +1725,7 @@ mod lifecycle_tests {
             Vec::new(),
         );
         app.screen = Screen::Index;
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        );
+        select_next_vault(&mut app);
         assert!(matches!(app.screen, Screen::Login));
         assert_eq!(app.config.authentication.method, Yubikey);
         assert_eq!(
@@ -1600,10 +1734,7 @@ mod lifecycle_tests {
         );
         let stale =
             crate::input::login::inject_attempt(&mut app, Instant::now() + Duration::from_secs(5));
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        );
+        select_next_vault(&mut app);
         assert_eq!(
             (app.config.yubikey.slot, app.config.yubikey.serial),
             (2, Some(222))
@@ -1611,10 +1742,7 @@ mod lifecycle_tests {
         stale.send(response()).unwrap();
         crate::input::login::poll_hardware(&mut app);
         assert!(matches!(app.screen, Screen::Login) && app.entries.is_empty());
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        );
+        select_next_vault(&mut app);
         assert_eq!(app.config.authentication.method, Password);
         assert_eq!(
             app.config.default_database,
@@ -1633,6 +1761,7 @@ mod lifecycle_tests {
             &mut app,
             Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
         );
+        assert!(app.vault_picker.is_none());
         assert!(matches!(app.screen, Screen::Index));
         assert_eq!(app.config.authentication.method, Password);
     }
@@ -1667,6 +1796,7 @@ mod lifecycle_tests {
             &mut app,
             Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
         );
+        assert!(app.vault_picker.is_none());
         assert!(matches!(app.screen, Screen::Index));
         assert_eq!(app.config.authentication.method, Password);
         assert_eq!(app.entries[0].name, "pending-entry");
@@ -1791,10 +1921,7 @@ mod lifecycle_tests {
         app.password = "synthetic-password".into();
         crate::input::login::handle_login_input(&mut app, KeyCode::Enter);
         assert!(matches!(app.screen, Screen::Index));
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        );
+        select_next_vault(&mut app);
         assert!(matches!(app.screen, Screen::Login));
         assert_eq!(
             (app.config.yubikey.slot, app.config.yubikey.serial),
@@ -1810,10 +1937,7 @@ mod lifecycle_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(app.screen, Screen::Index));
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        );
+        select_next_vault(&mut app);
         assert_eq!(app.config.authentication.method, Password);
         app.password = "synthetic-password".into();
         crate::input::login::handle_login_input(&mut app, KeyCode::Enter);

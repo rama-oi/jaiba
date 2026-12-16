@@ -69,8 +69,9 @@ Named vaults can instead use `[[vaults]]` entries with `name`, `path`, and
 `authentication = "yubikey"`; the optional fields are `yubikey_slot`,
 `yubikey_serial`, and `yubikey_touch_timeout_seconds`. Use `authentication =
 "password"` and an optional `keyfile` for password vaults. Do not mix named
-vaults with global database, keyfile or authentication settings. Ctrl+V cycles
-configured vaults; switching is blocked for unsaved changes or multiple open
+vaults with global database, keyfile or authentication settings. Ctrl+V lists configured
+vaults. Use ↑/↓ or j/k to navigate, Enter to select and Esc to cancel.
+Opening the list cancels a pending hardware login. Press R to retry. Switching is blocked for unsaved changes or multiple open
 tabs. For primary and backup configuration see [the operator guide](docs/backup-yubikey.md).
 
 [Final validation](docs/yubikey-final-validation.md) records physical results for the tested binary. KeePassium Pro 2.6.177 passed with one key connected at a time. Simultaneous keys previously caused intermittent save errors. Disable **Settings → Data Protection → Cache Derived Encryption Keys** in KeePassium for a fresh hardware challenge on every new unlock. Test on local disposable copies. Verify each spare before relying on it. Reprogramming a slot can make the current database and earlier recovery points inaccessible.

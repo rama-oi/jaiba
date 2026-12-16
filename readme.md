@@ -112,8 +112,11 @@ backup_keep = 10
 yubikey_touch_timeout_seconds = 30
 ```
 
-The first entry is selected at startup; Ctrl+V cycles configured vaults from
-the login screen or the main index. Switching locks the current vault. Switching
+The first vault is selected at startup. Press Ctrl+V on the login screen or
+main index to list configured vaults. The current vault is marked with *.
+Use ↑/↓ or j/k to navigate, Home/End to jump to the first/last vault,
+Enter to select and Esc to cancel. Switching to
+another vault locks the current one. Switching
 is blocked if there are unsaved changes or multiple open tabs. A missing
 authentication method means password; YubiKey defaults to slot 2, automatic
 device selection, and a 30-second timeout. The `yubikey` Cargo feature is

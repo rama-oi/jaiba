@@ -307,3 +307,37 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
 
     frame.set_cursor_position((cursor_x, input_area.y + 1));
 }
+
+pub fn draw_vault_picker(frame: &mut Frame, app: &App, cursor: usize) {
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{List, ListState};
+    let area = frame.area();
+    let width = area.width.min(56);
+    let height = area
+        .height
+        .min((app.config.vaults.len() + 2).min(18) as u16);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let rows = app.config.vaults.iter().enumerate().map(|(i, vault)| {
+        let marker = if i == app.selected_vault { "*" } else { " " };
+        format!("{marker} {}", vault.name)
+    });
+    let list = List::new(rows)
+        .block(
+            Block::bordered()
+                .border_style(Style::new().fg(app.theme.border))
+                .title(" Select vault ")
+                .title_bottom(" ↑↓ j/k   Enter: select   Esc: cancel "),
+        )
+        .highlight_symbol("> ")
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(
+        list,
+        popup,
+        &mut ListState::default().with_selected(Some(cursor)),
+    );
+}
