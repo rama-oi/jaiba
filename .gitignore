@@ -4,3 +4,11 @@ target
 *.pdb
 .tmp
 **/mutants.out*/
+.DS_Store
+._*
+*.tmp
+*.kdbx
+*.keyx
+__pycache__/
+vendor/keepass/.cargo-ok
+vendor/keepass/.cargo_vcs_info.json

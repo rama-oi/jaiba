@@ -13,3 +13,38 @@ clipboard_timeout = 15
 
 # Name of a theme installed in ~/.config/rama/themes/.
 theme = "catppuccin-mocha"
+# Optional YubiKey authentication (build with --features yubikey).
+# Primary wins. Without it, one authorized spare is automatic.
+# Choose between multiple spares with arrows and Enter. R rescans.
+# Never put the HMAC secret here or overwrite a working slot.
+# A database backup still requires the credentials used when it was made.
+# See YUBIKEY-TESTING.md. Test writes on disposable local copies only.
+# Touch-required slots need three touches per save (source, write, verify).
+# Ctrl+Y accepts draft loss on any lock for this edit. Ctrl+T covers this tab until lock.
+# Esc cancels an active save. R retries before lock. Conflicts block replacement.
+# Keep an encrypted backup. KeePassXC writes and iCloud are unverified.
+# To use configured vaults, remove the global default_database and keyfile
+# settings above and uncomment entries like these:
+# [[vaults]]
+# name = "personal"
+# path = "/path/to/Personal.kdbx"
+# authentication = "password"
+# keyfile = "/path/to/personal.key"
+#
+# [[vaults]]
+# name = "work"
+# path = "/path/to/Work.kdbx"
+# authentication = "yubikey"
+# yubikey_slot = 2
+# yubikey_serial = 12345678
+# Optional examples only. Each spare needs the same secret in the same slot.
+# yubikey_backup_serials = [23456789, 34567890]
+# yubikey_touch_timeout_seconds = 30
+
+# lock_on_disconnect = true
+# auto_backup = true
+# backup_keep = 10
+# backup_directory = "~/.local/share/jaiba/backups"
+# For standalone mode put these before any tables. Omit lock_on_disconnect
+# for password vaults. To disable backups, set auto_backup = false alone.
+# Keep backups private and outside cloud storage. See docs/save-safety-validation.md.

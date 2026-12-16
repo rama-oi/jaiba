@@ -43,7 +43,7 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
     let input_area = horizontal[1];
 
     // Calculate available input characters
-    app.max_len = (input_area.width - 2) as usize;
+    app.max_len = input_area.width.saturating_sub(2) as usize;
 
     let missing = database_missing(app);
 
@@ -52,7 +52,21 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
         Static(&'a str),
     }
 
-    let (title, content) = if app.creating_database {
+    let hardware = app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey;
+    #[cfg(feature = "yubikey")]
+    let hardware_idle = app.hardware_auto_started && app.hardware_attempt.is_none();
+    #[cfg(not(feature = "yubikey"))]
+    let hardware_idle = false;
+    let (title, content) = if hardware {
+        (
+            " YubiKey ",
+            BoxContent::Static(if hardware_idle {
+                "[R] authenticate  [Esc] quit"
+            } else {
+                "Finding authorized YubiKey… [Esc] cancel"
+            }),
+        )
+    } else if app.creating_database {
         if app.confirming_new_db_password {
             (
                 " Confirm master password ",
@@ -75,6 +89,36 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
         BoxContent::Static(text) => text.to_string(),
     };
 
+    #[cfg(feature = "yubikey")]
+    let input_text = if hardware {
+        let settings = &app.config.yubikey;
+        if let Some(s) = app.key_choices.first() {
+            format!("{} [↑↓] [Enter]", settings.label(*s))
+        } else if let Some([s]) = app
+            .hardware_attempt
+            .as_ref()
+            .and_then(|a| a.selection.get())
+            .map(Vec::as_slice)
+        {
+            format!("Touch {} [Esc] cancel", settings.label(*s))
+        } else {
+            input_text
+        }
+    } else {
+        input_text
+    };
+    let title = if let Some(vault) = app.config.vaults.get(app.selected_vault) {
+        if hardware {
+            format!(
+                " {} — YubiKey slot {} [Ctrl+V] ",
+                vault.name, app.config.yubikey.slot
+            )
+        } else {
+            format!(" {} — password [Ctrl+V] ", vault.name)
+        }
+    } else {
+        title.to_owned()
+    };
     let input = Paragraph::new(input_text)
         .alignment(Alignment::Center)
         .block(
@@ -243,7 +287,9 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
     }
 
     // Keep cursor inside the box, but only while actually typing into it.
-    let typed_len = if app.creating_database {
+    let typed_len = if hardware {
+        return;
+    } else if app.creating_database {
         if app.confirming_new_db_password {
             app.new_db_confirm.chars().count() as u16
         } else {
@@ -256,8 +302,42 @@ pub fn draw_login(frame: &mut Frame, app: &mut App) {
         app.password.chars().count() as u16
     };
 
-    let inner_width = input_area.width - 1;
+    let inner_width = input_area.width.saturating_sub(1);
     let cursor_x = input_area.x + (inner_width.saturating_sub(typed_len) / 2) + typed_len;
 
     frame.set_cursor_position((cursor_x, input_area.y + 1));
+}
+
+pub fn draw_vault_picker(frame: &mut Frame, app: &App, cursor: usize) {
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{List, ListState};
+    let area = frame.area();
+    let width = area.width.min(56);
+    let height = area
+        .height
+        .min((app.config.vaults.len() + 2).min(18) as u16);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let rows = app.config.vaults.iter().enumerate().map(|(i, vault)| {
+        let marker = if i == app.selected_vault { "*" } else { " " };
+        format!("{marker} {}", vault.name)
+    });
+    let list = List::new(rows)
+        .block(
+            Block::bordered()
+                .border_style(Style::new().fg(app.theme.border))
+                .title(" Select vault ")
+                .title_bottom(" ↑↓ j/k   Enter: select   Esc: cancel "),
+        )
+        .highlight_symbol("> ")
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(
+        list,
+        popup,
+        &mut ListState::default().with_selected(Some(cursor)),
+    );
 }

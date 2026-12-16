@@ -4,10 +4,19 @@ use std::path::Path;
 use crossterm::event::KeyCode;
 
 use crate::app::{App, OpenDatabaseStep, Screen};
-use crate::db::{calculate_warnings, unlock_database};
+use crate::db::calculate_warnings;
 use crate::util::expand_tilde;
 
 pub fn handle_open_database_input(app: &mut App, key: KeyCode) {
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey {
+        app.status = Some("YubiKey mode is read-only".into());
+        app.screen = if app.kdbx.is_some() {
+            Screen::Index
+        } else {
+            Screen::Login
+        };
+        return;
+    }
     match key {
         KeyCode::Esc => {
             app.reset_open_database();
@@ -142,42 +151,6 @@ fn common_prefix(values: &[String]) -> String {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{common_prefix, join_completion_path, split_path_input};
-
-    #[test]
-    fn splits_file_name_from_directory_prefix() {
-        assert_eq!(
-            split_path_input("~/vaults/wo"),
-            ("~/vaults/".to_string(), "wo".to_string())
-        );
-        assert_eq!(
-            split_path_input("vaults/"),
-            ("vaults/".to_string(), String::new())
-        );
-        assert_eq!(split_path_input("wo"), (String::new(), "wo".to_string()));
-    }
-
-    #[test]
-    fn finds_shared_completion_prefix() {
-        assert_eq!(
-            common_prefix(&["one.kdbx".into(), "only.kdbx".into()]),
-            "on"
-        );
-        assert_eq!(common_prefix(&["vault.kdbx".into()]), "vault.kdbx");
-    }
-
-    #[test]
-    fn preserves_typed_directory_prefix() {
-        assert_eq!(
-            join_completion_path("~/vaults/", "main.kdbx"),
-            "~/vaults/main.kdbx"
-        );
-        assert_eq!(join_completion_path("", "main.kdbx"), "main.kdbx");
-    }
-}
-
 fn current_buffer(app: &mut App) -> &mut String {
     match app.open_database_step {
         OpenDatabaseStep::Path => &mut app.open_path_buffer,
@@ -226,10 +199,13 @@ fn finish_open_database(app: &mut App) {
         return;
     }
 
-    match unlock_database(&path, &app.open_password_buffer, keyfile.as_deref()) {
-        Ok((db, key, mut entries)) => {
+    match crate::db::build_database_key(&app.open_password_buffer, keyfile.as_deref())
+        .and_then(|k| crate::db::open_revision(&path, k))
+    {
+        Ok(((db, key, mut entries), revision)) => {
             calculate_warnings(&mut entries);
             app.add_tab(path, keyfile, db, key, entries);
+            app.tabs[app.active_tab].revision = Some(revision);
             app.reset_open_database();
             app.status = Some("database opened".to_string());
             app.screen = Screen::Index;
@@ -238,5 +214,41 @@ fn finish_open_database(app: &mut App) {
             app.open_password_buffer.clear();
             app.status = Some(format!("couldn't open database: {err:#}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{common_prefix, join_completion_path, split_path_input};
+
+    #[test]
+    fn splits_file_name_from_directory_prefix() {
+        assert_eq!(
+            split_path_input("~/vaults/wo"),
+            ("~/vaults/".to_string(), "wo".to_string())
+        );
+        assert_eq!(
+            split_path_input("vaults/"),
+            ("vaults/".to_string(), String::new())
+        );
+        assert_eq!(split_path_input("wo"), (String::new(), "wo".to_string()));
+    }
+
+    #[test]
+    fn finds_shared_completion_prefix() {
+        assert_eq!(
+            common_prefix(&["one.kdbx".into(), "only.kdbx".into()]),
+            "on"
+        );
+        assert_eq!(common_prefix(&["vault.kdbx".into()]), "vault.kdbx");
+    }
+
+    #[test]
+    fn preserves_typed_directory_prefix() {
+        assert_eq!(
+            join_completion_path("~/vaults/", "main.kdbx"),
+            "~/vaults/main.kdbx"
+        );
+        assert_eq!(join_completion_path("", "main.kdbx"), "main.kdbx");
     }
 }

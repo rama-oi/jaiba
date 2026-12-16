@@ -137,7 +137,33 @@ pub fn draw_index(frame: &mut Frame, app: &mut App) {
     let full_area = frame.area();
 
     let help_width = full_area.width.saturating_sub(2);
-    let help_lines = wrap_help_items(help_items(app.slim_mode, app.show_archived), help_width);
+    let mut shortcuts =
+        if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey {
+            vec![
+                "[↑↓] navigate",
+                "[^u] cp_user",
+                "[^p] cp_password",
+                "[^t] cp_totp",
+                "[^r] cp_url",
+                "[^l] archived_list",
+                "[^k] lock",
+                "[enter] details",
+                "[esc] quit",
+            ]
+        } else {
+            let mut items = help_items(app.slim_mode, app.show_archived).to_vec();
+            items.push("[^k] lock");
+            items
+        };
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && crate::saving::writable(app)
+    {
+        shortcuts.extend(["[^a] add", "[^h] archive", "[^s] import settings"]);
+    }
+    if !app.config.vaults.is_empty() {
+        shortcuts.push("[^v] switch_vault");
+    }
+    let help_lines = wrap_help_items(&shortcuts, help_width);
     let help_height = help_lines.len() as u16;
     let tab_height = if app.tabs.len() >= 2 { 2 } else { 0 };
 

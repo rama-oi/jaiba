@@ -140,7 +140,17 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) {
     let accent_style = Style::new().fg(theme.accent);
     let border_style = Style::new().fg(theme.border);
 
-    let help_items = if editing_field {
+    let help_items = if app.config.authentication.method
+        == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+    {
+        &[
+            "[↑↓] navigate",
+            "[v] toggle visibility",
+            "[^k] lock",
+            "[esc] close",
+        ][..]
+    } else if editing_field {
         field_help_items(app.slim_mode)
     } else {
         nav_help_items(app.slim_mode)
@@ -264,6 +274,13 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) {
         " Entry "
     };
 
+    let title = if app.save.consent
+        && (is_new_entry || app.editing_field || crate::input::edit::has_unsaved_changes(app))
+    {
+        format!("{title}• Draft (lock discards) ")
+    } else {
+        title.to_owned()
+    };
     let list = List::new(items)
         .block(
             Block::default()

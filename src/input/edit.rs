@@ -1,12 +1,24 @@
 use crossterm::event::KeyCode;
 
 use crate::app::{App, Screen};
-use crate::db::{calculate_warnings, delete_entry, save_database};
+use crate::db::calculate_warnings;
 
 const FIELD_COUNT: usize = 7;
 const LAST_MODIFIED_INDEX: usize = 6;
 
 pub fn handle_edit_input(app: &mut App, key: KeyCode) {
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+    {
+        match key {
+            KeyCode::Esc => reset_edit_state(app),
+            KeyCode::Char('v') => app.reveal_password = !app.reveal_password,
+            KeyCode::Up => move_selection(app, -1),
+            KeyCode::Down => move_selection(app, 1),
+            _ => app.status = Some("YubiKey mode is read-only".into()),
+        }
+        return;
+    }
     if app.editing_field {
         handle_field_input(app, key);
         return;
@@ -123,7 +135,7 @@ fn request_close_edit(app: &mut App) {
     }
 }
 
-fn has_unsaved_changes(app: &App) -> bool {
+pub(crate) fn has_unsaved_changes(app: &App) -> bool {
     let (Some(entry), Some(original)) = (app.edit_entry.as_ref(), app.edit_original.as_ref())
     else {
         return false;
@@ -165,6 +177,9 @@ fn close_edit(app: &mut App) {
 }
 
 fn reset_edit_state(app: &mut App) {
+    if !app.unsaved_changes {
+        app.save.consent = false;
+    }
     app.edit_entry = None;
     app.edit_original = None;
     app.edit_target = None;
@@ -208,21 +223,20 @@ fn save_edit(app: &mut App) {
 }
 
 pub(crate) fn persist_entry(app: &mut App, idx: usize) {
-    let path = app.active_database_path();
-    let (Some(db), Some(key), Some(path)) = (app.kdbx.as_mut(), app.db_key.as_ref(), path.as_ref())
-    else {
-        app.status = Some("Not saved: database is locked".to_string());
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+    {
+        app.status = Some("YubiKey mode is read-only".into());
         return;
-    };
-
-    let Some(target) = app.entries.get_mut(idx) else {
-        return;
-    };
-
-    match save_database(path, key, db, std::slice::from_mut(target)) {
-        Ok(()) => app.status = Some("Saved".to_string()),
-        Err(err) => app.status = Some(format!("Failed to save: {err:#}")),
     }
+    let (Some(db), Some(entry)) = (app.kdbx.as_mut(), app.entries.get_mut(idx)) else {
+        return;
+    };
+    if crate::db::write_entry(db, entry).is_err() {
+        app.status = Some("Entry missing".into());
+        return;
+    }
+    crate::saving::start(app);
 }
 
 fn start_delete_confirmation(app: &mut App) {
@@ -250,20 +264,17 @@ fn delete_current_entry(app: &mut App) {
     };
 
     if let Some(id) = entry.id {
-        let path = app.active_database_path();
-        let (Some(db), Some(key), Some(path)) =
-            (app.kdbx.as_mut(), app.db_key.as_ref(), path.as_ref())
-        else {
-            app.status = Some("Not deleted: database is locked".to_string());
+        let Some(db) = app.kdbx.as_mut() else {
             app.edit_entry = Some(entry);
             return;
         };
-
-        if let Err(err) = delete_entry(path, key, db, id) {
-            app.status = Some(format!("Failed to delete: {err:#}"));
+        let Some(mut target) = db.entry_mut(id) else {
+            app.status = Some("Entry missing".into());
             app.edit_entry = Some(entry);
             return;
-        }
+        };
+        target.track_changes().remove();
+        db.compact_attachment_ids();
     }
 
     if let Some(idx) = app.edit_target {
@@ -275,6 +286,8 @@ fn delete_current_entry(app: &mut App) {
     calculate_warnings(&mut app.entries);
     app.refresh_filter();
 
+    if entry.id.is_some() {
+        crate::saving::start(app);
+    }
     reset_edit_state(app);
-    app.status = Some("Entry deleted".to_string());
 }

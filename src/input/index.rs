@@ -3,7 +3,30 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::app::App;
 use crate::input::command::{handle_shortcut, preview_entry};
 
+fn read_only_allows(key: KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        matches!(key.code, KeyCode::Char('u' | 'p' | 't' | 'r' | 'l' | 'k'))
+    } else {
+        true
+    }
+}
+
 pub fn handle_index_input(app: &mut App, key: KeyEvent) {
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !read_only_allows(key)
+        && !matches!(key.code, KeyCode::Char('a' | 's' | 'h'))
+    {
+        return;
+    }
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !read_only_allows(key)
+    {
+        app.status = Some("YubiKey mode is read-only".into());
+        return;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('o') => {
@@ -12,6 +35,10 @@ pub fn handle_index_input(app: &mut App, key: KeyEvent) {
                 return;
             }
             KeyCode::Char('w') => {
+                if app.unsaved_changes {
+                    app.status = Some("Cannot close: unsaved changes need attention".into());
+                    return;
+                }
                 app.close_active_tab();
                 return;
             }
@@ -55,7 +82,11 @@ pub fn handle_index_input(app: &mut App, key: KeyEvent) {
         }
 
         KeyCode::Esc => {
-            app.should_quit = true;
+            if app.unsaved_changes {
+                app.status = Some("Cannot quit: unsaved changes need attention".into());
+            } else {
+                app.should_quit = true;
+            }
         }
 
         KeyCode::Down => {
@@ -110,4 +141,30 @@ fn switch_relative(app: &mut App, delta: isize) {
     let count = app.tabs.len() as isize;
     let target = (app.active_tab as isize + delta).rem_euclid(count) as usize;
     app.switch_tab(target);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn read_only_blocks_all_mutating_entry_points() {
+        for key in ['a', 's', 'h', 'o', 'w'] {
+            assert!(!read_only_allows(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL
+            )));
+        }
+        assert!(read_only_allows(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(read_only_allows(KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(read_only_allows(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL
+        )));
+    }
 }

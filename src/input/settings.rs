@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
@@ -20,6 +19,13 @@ pub const IMPORT_ROW: usize = 6;
 pub const EXPORT_ROW: usize = 7;
 
 pub fn handle_settings_input(app: &mut App, key: KeyCode) {
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+    {
+        app.status = Some("YubiKey mode is read-only".into());
+        app.screen = crate::app::Screen::Index;
+        return;
+    }
     if app.exporting_database {
         handle_export_input(app, key);
         return;
@@ -84,6 +90,12 @@ fn activate_selected(app: &mut App) {
         return;
     };
 
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && selected != IMPORT_ROW
+    {
+        app.status = Some("Only import is available for YubiKey vaults".into());
+        return;
+    }
     match selected {
         DATABASE_ROW => start_editing_database(app),
         KEYFILE_ROW => start_editing_keyfile(app),
@@ -156,6 +168,11 @@ fn commit_field(app: &mut App) {
     let value = std::mem::take(&mut app.field_buffer);
     app.editing_field = false;
 
+    if !app.config.vaults.is_empty() && matches!(selected, DATABASE_ROW | KEYFILE_ROW) {
+        app.status = Some("Edit configured vault paths in the configuration file".into());
+        return;
+    }
+
     match selected {
         DATABASE_ROW => {
             app.config.default_database = if value.trim().is_empty() {
@@ -209,14 +226,15 @@ fn start_change_password(app: &mut App) {
     app.current_password_buffer.clear();
     app.new_password_buffer.clear();
     app.new_password_confirm.clear();
-    app.password_change_step = PasswordChangeStep::CurrentPassword;
+    app.password_change_step = PasswordChangeStep::Current;
     app.changing_password = true;
     app.status = None;
 }
 
 fn cancel_change_password(app: &mut App) {
+    app.save.consent = false;
     app.changing_password = false;
-    app.password_change_step = PasswordChangeStep::CurrentPassword;
+    app.password_change_step = PasswordChangeStep::Current;
     app.current_password_buffer.clear();
     app.new_password_buffer.clear();
     app.new_password_confirm.clear();
@@ -230,9 +248,9 @@ fn handle_change_password_input(app: &mut App, key: KeyCode) {
             let limit = app.max_len.max(1);
 
             let buffer = match app.password_change_step {
-                PasswordChangeStep::CurrentPassword => &mut app.current_password_buffer,
-                PasswordChangeStep::NewPassword => &mut app.new_password_buffer,
-                PasswordChangeStep::ConfirmNewPassword => &mut app.new_password_confirm,
+                PasswordChangeStep::Current => &mut app.current_password_buffer,
+                PasswordChangeStep::New => &mut app.new_password_buffer,
+                PasswordChangeStep::ConfirmNew => &mut app.new_password_confirm,
             };
 
             if buffer.len() < limit {
@@ -244,24 +262,24 @@ fn handle_change_password_input(app: &mut App, key: KeyCode) {
             app.status = None;
 
             let buffer = match app.password_change_step {
-                PasswordChangeStep::CurrentPassword => &mut app.current_password_buffer,
-                PasswordChangeStep::NewPassword => &mut app.new_password_buffer,
-                PasswordChangeStep::ConfirmNewPassword => &mut app.new_password_confirm,
+                PasswordChangeStep::Current => &mut app.current_password_buffer,
+                PasswordChangeStep::New => &mut app.new_password_buffer,
+                PasswordChangeStep::ConfirmNew => &mut app.new_password_confirm,
             };
 
             buffer.pop();
         }
 
         KeyCode::Enter => match app.password_change_step {
-            PasswordChangeStep::CurrentPassword => verify_current_password(app),
-            PasswordChangeStep::NewPassword => {
+            PasswordChangeStep::Current => verify_current_password(app),
+            PasswordChangeStep::New => {
                 if app.new_password_buffer.is_empty() {
                     app.status = Some("new password can't be empty".to_string());
                 } else {
-                    app.password_change_step = PasswordChangeStep::ConfirmNewPassword;
+                    app.password_change_step = PasswordChangeStep::ConfirmNew;
                 }
             }
-            PasswordChangeStep::ConfirmNewPassword => commit_password_change(app),
+            PasswordChangeStep::ConfirmNew => commit_password_change(app),
         },
 
         KeyCode::Esc => cancel_change_password(app),
@@ -285,7 +303,7 @@ fn verify_current_password(app: &mut App) {
         Ok(_) => {
             app.current_password_buffer.clear();
             app.status = None;
-            app.password_change_step = PasswordChangeStep::NewPassword;
+            app.password_change_step = PasswordChangeStep::New;
         }
         Err(err) => {
             app.status = Some(if app.config.keyfile.is_some() {
@@ -302,43 +320,28 @@ fn commit_password_change(app: &mut App) {
     if app.new_password_confirm != app.new_password_buffer {
         app.status = Some("passwords don't match".to_string());
         app.new_password_confirm.clear();
-        app.password_change_step = PasswordChangeStep::NewPassword;
+        app.password_change_step = PasswordChangeStep::New;
         return;
     }
 
-    let new_key = match build_database_key(&app.new_password_buffer, app.config.keyfile.as_deref())
-    {
+    let new_key = match build_database_key(
+        &app.new_password_buffer,
+        app.active_keyfile_path().as_deref(),
+    ) {
         Ok(key) => key,
         Err(err) => {
             app.status = Some(format!("couldn't change password: {err:#}"));
             app.new_password_buffer.clear();
             app.new_password_confirm.clear();
-            app.password_change_step = PasswordChangeStep::NewPassword;
+            app.password_change_step = PasswordChangeStep::New;
             return;
         }
     };
 
-    let Some(path) = app.active_database_path() else {
-        app.status = Some("no unlocked database".to_string());
-        cancel_change_password(app);
-        return;
-    };
-    let Some(db) = app.kdbx.as_mut() else {
-        app.status = Some("no unlocked database".to_string());
-        cancel_change_password(app);
-        return;
-    };
-
-    app.status = Some(match save_database(&path, &new_key, db, &mut app.entries) {
-        Ok(()) => {
-            app.db_key = Some(new_key);
-            "master password changed".to_string()
-        }
-        Err(err) => format!("couldn't change password: {err:#}"),
-    });
-
+    app.save.new_key = Some(new_key);
+    crate::saving::start(app);
     app.changing_password = false;
-    app.password_change_step = PasswordChangeStep::CurrentPassword;
+    app.password_change_step = PasswordChangeStep::Current;
     app.current_password_buffer.clear();
     app.new_password_buffer.clear();
     app.new_password_confirm.clear();
@@ -359,6 +362,7 @@ fn reset_import_state(app: &mut App) {
 }
 
 fn cancel_import(app: &mut App) {
+    app.save.consent = false;
     reset_import_state(app);
     app.status = None;
 }
@@ -425,12 +429,12 @@ fn confirm_import_path(app: &mut App) {
         }
 
         Ok(crate::import::ImportFormat::Csv) => match crate::import::import_csv(&path) {
-            Ok(entries) => finish_import(app, entries, &path),
+            Ok(entries) => finish_import(app, entries),
             Err(err) => app.status = Some(format!("couldn't import: {err:#}")),
         },
 
         Ok(crate::import::ImportFormat::Json) => match crate::import::import_json(&path) {
-            Ok(entries) => finish_import(app, entries, &path),
+            Ok(entries) => finish_import(app, entries),
             Err(err) => app.status = Some(format!("couldn't import: {err:#}")),
         },
 
@@ -445,7 +449,7 @@ fn confirm_import_kdbx_password(app: &mut App) {
     };
 
     match crate::import::import_kdbx(&path, &app.import_kdbx_password_buffer) {
-        Ok(entries) => finish_import(app, entries, &path),
+        Ok(entries) => finish_import(app, entries),
         Err(err) => {
             app.status = Some(format!("{err:#}"));
             app.import_kdbx_password_buffer.clear();
@@ -453,35 +457,16 @@ fn confirm_import_kdbx_password(app: &mut App) {
     }
 }
 
-fn finish_import(app: &mut App, imported: Vec<Entry>, source: &Path) {
-    let count = imported.len();
-
+fn finish_import(app: &mut App, imported: Vec<Entry>) {
+    let Some(db) = app.kdbx.as_mut() else { return };
     for mut entry in imported {
         entry.id = None;
+        crate::db::write_entry(db, &mut entry).expect("new entries have no existing ID");
         app.entries.push(entry);
     }
-
     calculate_warnings(&mut app.entries);
     app.refresh_filter();
-
-    let (Some(path), Some(key), Some(db)) = (
-        app.active_database_path(),
-        app.db_key.clone(),
-        app.kdbx.as_mut(),
-    ) else {
-        app.status = Some(format!(
-            "imported {count} entries from {}, but couldn't save: database is locked",
-            source.display()
-        ));
-        reset_import_state(app);
-        return;
-    };
-
-    app.status = Some(match save_database(&path, &key, db, &mut app.entries) {
-        Ok(()) => format!("imported {count} entries from {}", source.display()),
-        Err(err) => format!("imported {count} entries, but failed to save: {err:#}"),
-    });
-
+    crate::saving::start(app);
     reset_import_state(app);
 }
 
@@ -584,6 +569,14 @@ fn do_export(app: &mut App) {
         }
     };
 
+    if app.tabs.iter().any(|tab| {
+        tab.path == path
+            || matches!((tab.path.canonicalize(),path.canonicalize()),(Ok(a),Ok(b)) if a==b)
+    }) {
+        reset_export_state(app);
+        app.status = Some("Cannot export over an open vault".into());
+        return;
+    }
     let count = app.entries.len();
 
     let result = match format {
@@ -594,7 +587,7 @@ fn do_export(app: &mut App) {
                 return;
             };
 
-            save_database(&path, &key, db, &mut app.entries)
+            save_database(&path, &key, &mut db.clone(), &mut [])
         }
         crate::export::ExportFormat::Csv => crate::export::export_csv(&path, &app.entries),
         crate::export::ExportFormat::Json => crate::export::export_json(&path, &app.entries),
@@ -602,7 +595,9 @@ fn do_export(app: &mut App) {
 
     app.status = Some(match result {
         Ok(()) => format!("exported {count} entries to {}", path.display()),
-        Err(err) => format!("couldn't export: {err:#}"),
+        Err(err) => {
+            format!("couldn't export: {err:#}")
+        }
     });
 
     reset_export_state(app);

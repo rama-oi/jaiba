@@ -5,9 +5,14 @@ mod db;
 mod export;
 mod import;
 mod input;
+#[cfg(feature = "yubikey")]
+mod presence;
+mod saving;
 mod theme;
 mod ui;
 mod util;
+#[cfg(feature = "yubikey")]
+pub mod worker;
 
 use std::io;
 use std::path::PathBuf;
@@ -67,6 +72,10 @@ use crossterm::{
 };
 
 fn main() -> io::Result<()> {
+    #[cfg(feature = "yubikey")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--jaiba-usb-worker")) {
+        return worker::hardware_worker();
+    }
     let options = match parse_cli_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
