@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -103,15 +103,27 @@ pub fn unlock_database(
     password: &str,
     keyfile_path: Option<&Path>,
 ) -> anyhow::Result<(Database, DatabaseKey, Vec<Entry>)> {
-    let mut file =
-        fs::File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
-
     let key = build_database_key(password, keyfile_path)?;
-    let db = Database::open(&mut file, key.clone()).map_err(|err| match keyfile_path {
+    unlock_with_key(path, key).map_err(|err| match keyfile_path {
         Some(_) => anyhow::anyhow!("unlock failed with password + keyfile: {err}"),
         None => anyhow::anyhow!("unlock failed with password: {err}"),
-    })?;
+    })
+}
 
+pub fn unlock_with_key(
+    path: &Path,
+    key: DatabaseKey,
+) -> anyhow::Result<(Database, DatabaseKey, Vec<Entry>)> {
+    Ok(open_revision(path, key)?.0)
+}
+pub type Opened = (Database, DatabaseKey, Vec<Entry>);
+pub fn open_revision(
+    path: &Path,
+    key: DatabaseKey,
+) -> anyhow::Result<(Opened, crate::saving::Revision)> {
+    let (bytes, revision) = crate::saving::read(path)?;
+    let db = Database::parse(&bytes, key.clone())
+        .map_err(|err| anyhow::anyhow!("database unlock failed: {err}"))?;
     let entries = db
         .iter_all_entries()
         .map(|e| {
@@ -137,7 +149,7 @@ pub fn unlock_database(
         })
         .collect();
 
-    Ok((db, key, entries))
+    Ok(((db, key, entries), revision))
 }
 
 pub fn create_database(
@@ -203,22 +215,72 @@ pub fn save_database(
 }
 
 fn write_to_disk(path: &Path, key: &DatabaseKey, db: &Database) -> anyhow::Result<()> {
-    let tmp_path = sibling_tmp_path(path);
+    atomic_write(path, |file| {
+        db.save(file, key.clone())
+            .map_err(|err| anyhow::anyhow!("failed to write database: {err}"))
+    })
+}
 
-    {
-        let mut file = fs::File::create(&tmp_path)
-            .with_context(|| format!("couldn't create {}", tmp_path.display()))?;
+struct TempFile(PathBuf);
 
-        db.save(&mut file, key.clone())
-            .map_err(|err| anyhow::anyhow!("failed to write database: {err}"))?;
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
+}
 
-    fs::rename(&tmp_path, path).with_context(|| format!("couldn't replace {}", path.display()))?;
-
+fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+        Ok(_) => anyhow::bail!("database path is not a regular file: {}", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("couldn't inspect {}", path.display()));
+        }
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temporary, mut file) = loop {
+        let number = crate::saving::nonce()?;
+        let candidate = parent.join(format!(".jaiba-{}-{number}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (TempFile(candidate), file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("couldn't create temporary database"),
+        }
+    };
+    write(&mut file)?;
+    std::io::Write::flush(&mut file)?;
+    file.sync_all()
+        .context("couldn't sync temporary database")?;
+    if let Some(metadata) = &existing {
+        file.set_permissions(metadata.permissions())
+            .context("couldn't preserve database permissions")?;
+    }
+    drop(file);
+    if existing.is_some() {
+        fs::rename(&temporary.0, path)
+            .with_context(|| format!("couldn't replace {}", path.display()))?;
+    } else {
+        fs::hard_link(&temporary.0, path)
+            .with_context(|| format!("couldn't create {}", path.display()))?;
+    }
     Ok(())
 }
 
-fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
+pub(crate) fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
     match entry.id {
         Some(id) => {
             let mut e = db
@@ -237,40 +299,40 @@ fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn delete_entry(
-    path: &Path,
-    key: &DatabaseKey,
-    db: &mut Database,
-    id: EntryId,
-) -> anyhow::Result<()> {
-    db.entry_mut(id)
-        .context("entry no longer exists in the database")?
-        .remove();
-
-    write_to_disk(path, key, db)
-}
-
 fn apply_fields(e: &mut EntryMut<'_>, entry: &Entry) {
-    e.set_unprotected(fields::TITLE, entry.name.clone());
-    e.set_unprotected(fields::USERNAME, entry.user.clone());
-    e.set_protected(fields::PASSWORD, entry.password.clone());
-    e.set_unprotected(fields::URL, entry.url.clone());
-    e.set_unprotected(fields::OTP, entry.totp.clone());
-    e.set_unprotected(fields::NOTES, entry.notes.clone());
-    e.tags.retain(|tag| tag != ARCHIVED_TAG);
-    if entry.archived {
+    for (field, value) in [
+        (fields::TITLE, &entry.name),
+        (fields::USERNAME, &entry.user),
+        (fields::PASSWORD, &entry.password),
+        (fields::URL, &entry.url),
+        (fields::OTP, &entry.totp),
+        (fields::NOTES, &entry.notes),
+    ] {
+        // Preserve absent fields, legacy TOTP storage and existing protection
+        // when a different field or the archive tag is edited.
+        if entry.id.is_some()
+            && (e.get(field).unwrap_or_default() == value
+                || (field == fields::OTP && resolve_totp(&e.as_ref()) == *value))
+        {
+            continue;
+        }
+        if matches!(field, fields::PASSWORD | fields::OTP)
+            || e.fields.get(field).is_some_and(|v| v.is_protected())
+        {
+            e.set_protected(field, value.clone());
+        } else {
+            e.set_unprotected(field, value.clone());
+        }
+    }
+    if !entry.archived {
+        e.tags.retain(|tag| tag != ARCHIVED_TAG);
+    } else if !e.tags.iter().any(|tag| tag == ARCHIVED_TAG) {
         e.tags.push(ARCHIVED_TAG.to_string());
     }
     e.times.last_modification = Some(Times::now());
 }
 
-fn sibling_tmp_path(path: &Path) -> PathBuf {
-    let mut name: OsString = path.as_os_str().to_owned();
-    name.push(".tmp");
-    PathBuf::from(name)
-}
-
-pub fn calculate_warnings(entries: &mut Vec<Entry>) {
+pub fn calculate_warnings(entries: &mut [Entry]) {
     let mut password_counts: HashMap<(bool, String), u32> = HashMap::new();
     let mut user_counts: HashMap<(bool, String), u32> = HashMap::new();
 
@@ -312,14 +374,14 @@ pub fn calculate_warnings(entries: &mut Vec<Entry>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, build_database_key, calculate_warnings, create_database, save_database,
-        unlock_database,
+        Entry, atomic_write, build_database_key, calculate_warnings, create_database,
+        save_database, unlock_database,
     };
     use keepass::db::fields;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
     const XML_V1_KEYFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -361,6 +423,111 @@ mod tests {
             archived,
             ..Entry::default()
         }
+    }
+
+    #[test]
+    fn failed_write_preserves_original_and_removes_temporary_file() {
+        use std::io::Write;
+        let dir = TestDir::new();
+        let path = dir.join("vault.kdbx");
+        fs::write(&path, b"original").unwrap();
+        let result = atomic_write(&path, |file| {
+            file.write_all(b"incomplete")?;
+            anyhow::bail!("simulated save failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_rejects_symlink_and_preserves_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TestDir::new();
+        let path = dir.join("vault.kdbx");
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.kdbx");
+        symlink(&path, &link).unwrap();
+        assert!(atomic_write(&link, |_| Ok(())).is_err());
+        atomic_write(&path, |file| {
+            use std::io::Write;
+            file.write_all(b"replacement")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(feature = "yubikey")]
+    #[test]
+    fn synthetic_challenge_only_database_round_trips_and_rejects_wrong_secret() {
+        use keepass::{ChallengeResponseKey, Database, DatabaseKey};
+        let dir = TestDir::new();
+        let path = dir.join("synthetic.kdbx");
+        let key = DatabaseKey::new().with_challenge_response_key(
+            ChallengeResponseKey::LocalChallenge("0102030405060708090a0b0c0d0e0f1011121314".into()),
+        );
+        let wrong = DatabaseKey::new().with_challenge_response_key(
+            ChallengeResponseKey::LocalChallenge("1112131415161718191a1b1c1d1e1f2021222324".into()),
+        );
+        let mut db = Database::new();
+        db.root_mut().add_entry();
+        super::write_to_disk(&path, &key, &db).unwrap();
+        assert!(Database::open(&mut fs::File::open(&path).unwrap(), wrong).is_err());
+        let opened = Database::open(&mut fs::File::open(&path).unwrap(), key.clone()).unwrap();
+        super::write_to_disk(&path, &key, &opened).unwrap();
+        assert_eq!(
+            Database::open(&mut fs::File::open(path).unwrap(), key)
+                .unwrap()
+                .num_entries(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_database_key_is_rejected_without_writing_a_database() {
+        use keepass::{Database, DatabaseKey};
+        let dir = TestDir::new();
+        let path = dir.join("empty-key.kdbx");
+        assert!(super::write_to_disk(&path, &DatabaseKey::new(), &Database::new()).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "yubikey")]
+    #[test]
+    fn password_plus_synthetic_challenge_requires_both_components() {
+        use keepass::{ChallengeResponseKey, Database, DatabaseKey};
+        let dir = TestDir::new();
+        let path = dir.join("combined.kdbx");
+        let make_key = |password: &str, secret: &str| {
+            DatabaseKey::new()
+                .with_password(password)
+                .with_challenge_response_key(ChallengeResponseKey::LocalChallenge(secret.into()))
+        };
+        let secret = "0102030405060708090a0b0c0d0e0f1011121314";
+        let wrong_secret = "1112131415161718191a1b1c1d1e1f2021222324";
+        super::write_to_disk(&path, &make_key("synthetic", secret), &Database::new()).unwrap();
+        for key in [
+            make_key("wrong", secret),
+            make_key("synthetic", wrong_secret),
+            DatabaseKey::new().with_password("synthetic"),
+        ] {
+            assert!(Database::open(&mut fs::File::open(&path).unwrap(), key).is_err());
+        }
+        assert!(
+            Database::open(
+                &mut fs::File::open(&path).unwrap(),
+                make_key("synthetic", secret)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

@@ -3,6 +3,13 @@ use crate::clipboard::{cp_password, cp_totp, cp_url, cp_user};
 use crate::db::{Entry, calculate_warnings};
 
 pub fn handle_shortcut(app: &mut App, c: char) {
+    if app.config.authentication.method == crate::config::AuthenticationMethod::Yubikey
+        && !crate::saving::writable(app)
+        && matches!(c, 'a' | 's' | 'h')
+    {
+        app.status = Some("YubiKey mode is read-only".into());
+        return;
+    }
     match c {
         'u' => cp_user(app),
         'p' => cp_password(app),

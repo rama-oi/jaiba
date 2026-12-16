@@ -26,14 +26,6 @@ fn field_help_items(slim_mode: bool) -> &'static [&'static str] {
     }
 }
 
-fn theme_picker_help_items(slim_mode: bool) -> &'static [&'static str] {
-    if slim_mode {
-        &["[↑↓]", "[enter]", "[esc]"]
-    } else {
-        &["[↑↓] navigate", "[enter] apply", "[esc] cancel"]
-    }
-}
-
 fn change_password_help_items(slim_mode: bool) -> &'static [&'static str] {
     if slim_mode {
         &["[enter]", "[esc]"]
@@ -265,15 +257,15 @@ fn draw_change_password(frame: &mut Frame, app: &mut App) {
     app.max_len = (input_area.width - 2) as usize;
 
     let title = match app.password_change_step {
-        crate::app::PasswordChangeStep::CurrentPassword => " Current master password ",
-        crate::app::PasswordChangeStep::NewPassword => " New master password ",
-        crate::app::PasswordChangeStep::ConfirmNewPassword => " Confirm new master password ",
+        crate::app::PasswordChangeStep::Current => " Current master password ",
+        crate::app::PasswordChangeStep::New => " New master password ",
+        crate::app::PasswordChangeStep::ConfirmNew => " Confirm new master password ",
     };
 
     let buf = match app.password_change_step {
-        crate::app::PasswordChangeStep::CurrentPassword => &app.current_password_buffer,
-        crate::app::PasswordChangeStep::NewPassword => &app.new_password_buffer,
-        crate::app::PasswordChangeStep::ConfirmNewPassword => &app.new_password_confirm,
+        crate::app::PasswordChangeStep::Current => &app.current_password_buffer,
+        crate::app::PasswordChangeStep::New => &app.new_password_buffer,
+        crate::app::PasswordChangeStep::ConfirmNew => &app.new_password_confirm,
     };
 
     let input = Paragraph::new("•".repeat(buf.chars().count()))
@@ -295,11 +287,10 @@ fn draw_change_password(frame: &mut Frame, app: &mut App) {
     };
 
     let default_hint = match app.password_change_step {
-        crate::app::PasswordChangeStep::CurrentPassword => {
+        crate::app::PasswordChangeStep::Current => {
             "verify it's you before changing the master password"
         }
-        crate::app::PasswordChangeStep::NewPassword
-        | crate::app::PasswordChangeStep::ConfirmNewPassword => {
+        crate::app::PasswordChangeStep::New | crate::app::PasswordChangeStep::ConfirmNew => {
             "this re-encrypts your database file with the new password"
         }
     };

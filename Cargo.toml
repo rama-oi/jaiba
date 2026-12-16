@@ -17,7 +17,14 @@ exclude = [
     ".tmp",
 ]
 
+[features]
+default = []
+yubikey = ["keepass/challenge_response", "dep:challenge_response", "dep:nusb"]
+
 [dependencies]
+getrandom = "0.3"
+sha2 = "0.10"
+libc = "0.2"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 clap = { version = "4.5", features = ["derive"] }
@@ -28,8 +35,15 @@ csv = "1"
 anyhow = "1.0.104"
 toml = "1.1.4"
 keepass = { version = "0.13.20", features = ["save_kdbx4", "totp"] }
+challenge_response = { version = "0.5.46", default-features = false, features = ["rusb"], optional = true }
 chrono = "0.4.45"
 unicode-width = "0.2.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nusb = { version = "0.2.7", optional = true }
+
 [profile.release]
 strip = true
+
+[patch.crates-io]
+keepass = { path = "vendor/keepass" }
